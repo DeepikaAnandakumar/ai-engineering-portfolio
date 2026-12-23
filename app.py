@@ -69,6 +69,44 @@ def make_store():
 
 store=make_store()
 
+# The startup read verifies the actual Atlas connection, not merely the URI.
+# The opt-in smoke check writes only to a dedicated non-public collection.
+@app.on_event('startup')
+def verify_content_store():
+    if not isinstance(store, MongoStore):
+        return
+    import logging
+    logger = logging.getLogger('uvicorn.error')
+    try:
+        store.list(public=True)
+        logger.info('Portfolio MongoDB read: PASS')
+    except Exception as exc:
+        logger.error('Portfolio MongoDB read: FAIL (%s)', type(exc).__name__)
+        return
+    if os.getenv('PORTFOLIO_VERIFY_CRUD') != '1':
+        return
+    check = store.collection.database['_deployment_check']
+    token = uuid4().hex
+    try:
+        check.insert_one({'_id': token, 'state': 'created'})
+        if check.find_one({'_id': token, 'state': 'created'}) is None:
+            raise RuntimeError('Read verification failed')
+        if check.update_one({'_id': token}, {'$set': {'state': 'updated'}}).modified_count != 1:
+            raise RuntimeError('Update verification failed')
+        if check.find_one({'_id': token, 'state': 'updated'}) is None:
+            raise RuntimeError('Updated read verification failed')
+        if check.delete_one({'_id': token}).deleted_count != 1 or check.find_one({'_id': token}) is not None:
+            raise RuntimeError('Delete verification failed')
+        logger.info('Portfolio MongoDB CRUD smoke check: PASS')
+    except Exception as exc:
+        logger.error('Portfolio MongoDB CRUD smoke check: FAIL (%s)', type(exc).__name__)
+    finally:
+        try:
+            check.delete_one({'_id': token})
+        except Exception as exc:
+            logger.error('Portfolio MongoDB smoke check cleanup: FAIL (%s)', type(exc).__name__)
+
+
 def admin_auth(credentials: HTTPBasicCredentials|None=Depends(security)):
     password=os.getenv('ADMIN_PASSWORD')
     if not password or store is None:
